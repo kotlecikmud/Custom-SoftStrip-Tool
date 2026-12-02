@@ -12,6 +12,7 @@ Requires: Python 3.9+, numpy, Pillow.
 
     python cauzin_softstrip.py                       interactive menu
     python cauzin_softstrip.py encode a.bin b.txt -o out [--page A4]
+    python cauzin_softstrip.py encode my_folder -o out --format pdf     whole directory, recursive, to PDF
     python cauzin_softstrip.py decode scan1.png scan2.png -d outdir/
     python cauzin_softstrip.py verify out-1.png      structural check of a generated strip
     python cauzin_softstrip.py stress [--quick]      distortion / scale test battery
@@ -62,7 +63,7 @@ No hard-coded scale. Everything is measured from the strip itself:
               the final say - nothing is accepted on a guess.
 """
 
-__version__ = "01.00.00.00"
+__version__ = "01.02.01.00"
 
 import argparse
 import io
@@ -75,6 +76,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from PIL import Image
+
+PDF_RENDER_DPI = 600           # resolution for PDF pages that are not a single scanned image
+Image.MAX_IMAGE_PIXELS = None  # 1200 dpi A4 scans exceed Pillow's default bomb limit
 
 # --------------------------------------------------------------------------------------
 # constants
@@ -618,7 +622,66 @@ _OFFSETS = sorted(((dx, dy, ds) for dx in (0, -0.12, 0.12, -0.25, 0.25, -0.38, 0
                   key=lambda t: abs(t[0]) + abs(t[1]) + 10 * abs(t[2]))
 
 
-def _decode_upright(gray, refine=True):
+
+def _checksum_repair(q, bits0, ok0, n, k0, length, topk=5, max_groups=160):
+    """Last resort when parity-repair leaves a wrong checksum (ink spread can make the single
+    least-certain dibit of a failing parity group the wrong one). Every failing parity group may be
+    fixed by flipping its parity bit or one of its dibits; the strip checksum (ones'-complement sum, so
+    a flipped bit changes it by +-2^b mod 255) decides which combination is consistent, and among
+    those the one overriding the least evidence wins. Returns the payload or None."""
+    J, conf = 4 * n + 2, np.abs(q)
+    d0 = bits0[:, 1:-1]
+    groups = []
+    for r in np.flatnonzero(~ok0):
+        row, dd = bits0[r], bits0[r, 1:-1]
+        for side in (0, 1):
+            if side == 0:
+                bad = row[0] != (dd[1::2].sum() & 1)
+                cand = [0] + [1 + c for c in range(1, 4 * n, 2)]
+            else:
+                bad = row[-1] != (dd[0::2].sum() & 1)
+                cand = [J - 1] + [1 + c for c in range(0, 4 * n, 2)]
+            if not bad:
+                continue
+            pb = cand[0]
+            cand = sorted(cand, key=lambda i: conf[r, i])[:topk]
+            if pb not in cand:
+                cand.append(pb)
+            opts = []
+            for i in cand:
+                delta = 0
+                if i not in (0, J - 1) and r >= k0:
+                    byte, b = divmod((r - k0) * 4 * n + (i - 1), 8)[0], ((r - k0) * 4 * n + (i - 1)) % 8
+                    if 5 <= byte < 5 + length:
+                        delta = ((1 if bits0[r, i] == 0 else -1) * (1 << b)) % 255
+                opts.append((float(conf[r, i]), delta, (int(r), int(i))))
+            groups.append(opts)
+    if not groups or len(groups) > max_groups:
+        return None
+    st = to_bytes(d0[k0:].ravel())[:5 + length]
+    s = 0
+    for b in st[6:]:
+        s = ((s & 0xFF) + b + (s >> 8)) & 0x1FF
+    res = ((s & 0xFF) + (s >> 8) + st[5]) % 255
+    dp = {res: (0.0, [])}
+    for opts in groups:
+        nd = {}
+        for rs, (cost, ch) in dp.items():
+            for c, dl, pos in opts:
+                r2, c2 = (rs + dl) % 255, cost + c
+                if r2 not in nd or c2 < nd[r2][0]:
+                    nd[r2] = (c2, ch + [pos])
+        dp = nd
+    best = dp.get(1)                         # a valid strip has (sum + checksum byte) == 256 == 1 (mod 255)
+    if best is None or best[0] > 0.5 * len(groups):
+        return None
+    fixed = bits0.copy()
+    for r, i in best[1]:
+        fixed[r, i] ^= 1
+    p = to_bytes(fixed[:, 1:-1][k0:].ravel())[:5 + length]
+    return p if (len(p) == 5 + length and checksum(p[6:]) == p[5]) else None
+
+def _decode_upright(gray, refine=True, extra_rows=0):
     """Decode one strip from an (almost) upright greyscale array. Raises StripDecodeError."""
     g = np.asarray(gray, np.float32)
     t = _otsu(g)
@@ -705,7 +768,7 @@ def _decode_upright(gray, refine=True):
         slope = np.polyfit(yy[okm], A_raw[okm], 1)[0]
         phi = -math.degrees(math.atan(slope))
         if abs(phi) > 0.012:
-            return _decode_upright(_rotate(g, phi, wm), refine=False)
+            return _decode_upright(_rotate(g, phi, wm), refine=False, extra_rows=extra_rows)
 
     def Aat(y):
         return np.interp(y, yy, A)
@@ -838,6 +901,10 @@ def _decode_upright(gray, refine=True):
     crR = _crossings(yyR[selR], vR[selR], thrR, 0.2 * ampR) if ampR > 0.2 else []
     cR = _regularize(crR)
 
+    if extra_rows:                      # the strip's last row(s) lie beyond the bar run: extend at the measured pitch
+        Pt = float(np.median(np.diff(cL[-200:]))) if len(cL) > 3 else P0
+        cL = list(cL) + [cL[-1] + Pt * (i + 1) for i in range(extra_rows)]
+        ye = int(min(box.H - 1, ye + round(Pt * extra_rows)))
     nrows = len(cL)
     ybot = float(ye)
     last_gap = ybot - cL[-1]
@@ -863,8 +930,9 @@ def _decode_upright(gray, refine=True):
     good = np.isfinite(bR[:nrows])
     if good.mean() >= 0.8:
         idx = np.arange(nrows)
-        bR[:nrows] = np.interp(idx, idx[good], bR[:nrows][good])
-        bR[nrows] = ybot + (bR[nrows - 1] - bL[nrows - 1])
+        offs = np.interp(idx, idx[good], (bR[:nrows] - bL[:nrows])[good])
+        bR[:nrows] = bL[:nrows] + offs
+        bR[nrows] = ybot + offs[-1]
     else:
         notes.append("right row clock unreliable: parallel rows assumed")
         bR = bL + delta0
@@ -904,30 +972,33 @@ def _decode_upright(gray, refine=True):
     # line between the start bar and the rack. Every dibit has its own mandatory transition, so for
     # each dibit find the horizontal offset that maximises its contrast, then smooth those offsets
     # over neighbouring dibits and rows (the distortion is smooth) and sample again.
-    if bad0 > 0.02 * nrows:
-        O = np.linspace(-0.8, 0.8, 17)
-        C = np.abs(np.stack([sample(allrows, o) for o in O]))                  # (len(O), R, J)
-        cmax = C.max(0)
-        wgt = np.maximum(C - 0.85 * cmax[None], 0)                            # plateau centroid, not argmax
-        off = (O[:, None, None] * wgt).sum(0) / np.maximum(wgt.sum(0), 1e-9)
-        w2 = cmax ** 2
-        num, den = np.zeros_like(off), np.zeros_like(off)
-        padr, padc = 2, 4
-        po = np.pad(off * w2, ((padr, padr), (padc, padc)), mode="edge")
-        pw = np.pad(w2, ((padr, padr), (padc, padc)), mode="edge")
-        for dr in range(2 * padr + 1):
-            for dc in range(2 * padc + 1):
-                num += po[dr:dr + nrows, dc:dc + J]
-                den += pw[dr:dr + nrows, dc:dc + J]
-        base_dx[:] = num / np.maximum(den, 1e-9)
-        q2 = sample(allrows)
-        ok2 = parity_ok((q2 > 0).astype(np.uint8))
-        if ok2.sum() > ok.sum():
-            q, ok = q2, ok2
-            bits = (q > 0).astype(np.uint8)
-            notes.append(f"local re-clocking: parity-ok rows {nrows - bad0} -> {int(ok.sum())} of {nrows}")
-        else:
-            base_dx[:] = 0
+    if True:
+        best_state = (q, ok, np.zeros_like(base_dx))
+        for it in range(3):
+            O = np.linspace(-0.8 if it == 0 else -0.4, 0.8 if it == 0 else 0.4, 17)
+            C = np.abs(np.stack([sample(allrows, o) for o in O]))                  # (len(O), R, J)
+            cmax = C.max(0)
+            wgt = np.maximum(C - 0.85 * cmax[None], 0)                            # plateau centroid, not argmax
+            off = (O[:, None, None] * wgt).sum(0) / np.maximum(wgt.sum(0), 1e-9)
+            w2 = cmax ** 2
+            num, den = np.zeros_like(off), np.zeros_like(off)
+            padr, padc = 2, 4
+            po = np.pad(off * w2, ((padr, padr), (padc, padc)), mode="edge")
+            pw = np.pad(w2, ((padr, padr), (padc, padc)), mode="edge")
+            for dr in range(2 * padr + 1):
+                for dc in range(2 * padc + 1):
+                    num += po[dr:dr + nrows, dc:dc + J]
+                    den += pw[dr:dr + nrows, dc:dc + J]
+            base_dx[:] = base_dx + num / np.maximum(den, 1e-9)
+            q2 = sample(allrows)
+            ok2 = parity_ok((q2 > 0).astype(np.uint8))
+            if ok2.sum() > best_state[1].sum() or (ok2.sum() == best_state[1].sum() and np.abs(q2).mean() > np.abs(best_state[0]).mean()):
+                best_state = (q2, ok2, base_dx.copy())
+            else:
+                break
+        q, ok, bd = best_state
+        base_dx[:] = bd
+        bits = (q > 0).astype(np.uint8)
     bad0 = int((~ok).sum())
 
     # repair (maximum likelihood): for every failing row consider (a) flipping the least certain
@@ -935,6 +1006,7 @@ def _decode_upright(gray, refine=True):
     # row at small offsets. Of all parity-valid candidates keep the one that overrides the LEAST
     # nominal evidence (sum of |contrast| of the dibits it changes). Choosing by contrast alone
     # would let a shifted sample "fix" parity by corrupting a different dibit.
+    pre_bits, pre_ok, pre_q = bits.copy(), ok.copy(), q.copy()
     fail = np.flatnonzero(~ok)
     if fail.size:
         qn, bn = q[fail], bits[fail].copy()
@@ -978,10 +1050,17 @@ def _decode_upright(gray, refine=True):
         raise StripDecodeError("data sync bytes are not 00 00 00")
     length = int.from_bytes(stream[3:5], "little")
     if len(stream) < 5 + length:
+        short_rows = -(-(5 + length - len(stream)) // max(1, n // 2))
+        if extra_rows == 0 and 1 <= short_rows <= 3 and length < 65000:
+            return _decode_upright(gray, refine=refine, extra_rows=short_rows)
         raise StripDecodeError(f"strip truncated: needs {5 + length} bytes, read {len(stream)}")
     payload = stream[:5 + length]
     if checksum(payload[6:]) != payload[5]:
-        raise StripDecodeError(f"checksum mismatch ({int((~ok).sum())} parity-failed rows)")
+        alt = _checksum_repair(pre_q, pre_bits, pre_ok, n, k0, length)
+        if alt is None:
+            raise StripDecodeError(f"checksum mismatch ({int((~ok).sum())} parity-failed rows)")
+        payload = alt
+        notes.append("checksum-guided repair")
     return StripRead(payload, n, nrows, bad0, int((~ok).sum()), code, float(np.median(rowp)),
                      float(np.median(rowh)), notes)
 
@@ -1140,22 +1219,22 @@ def decode_image(img):
     return reads
 
 
-def load_images(path):
-    """Yield (label, PIL image) for an image file or every page of a PDF (needs PyMuPDF)."""
-    if not path.lower().endswith(".pdf"):
-        with Image.open(path) as im:
-            im.load()
-            yield path, im.copy()
-        return
+def _pdf_pages_pymupdf(path):
+    """Return a page generator, or None when PyMuPDF is not installed."""
     try:
         import pymupdf as fitz
     except ImportError:
         try:
             import fitz
         except ImportError:
-            raise StripError("reading PDFs needs PyMuPDF (pip install pymupdf); "
-                             "or export the pages as PNG/TIFF") from None
+            return None
+    return _iter_pymupdf(path, fitz)
+
+
+def _iter_pymupdf(path, fitz):
     doc = fitz.open(path)
+    if getattr(doc, "needs_pass", False):
+        raise StripError(f"{path}: the PDF is password protected")
     for i, page in enumerate(doc, 1):
         im = None
         imgs = page.get_images(full=True)
@@ -1166,9 +1245,94 @@ def load_images(path):
             except Exception:              # noqa: BLE001 - fall back to rendering
                 im = None
         if im is None:
-            pix = page.get_pixmap(dpi=600, colorspace=fitz.csGRAY)
+            pix = page.get_pixmap(dpi=PDF_RENDER_DPI, colorspace=fitz.csGRAY)
             im = Image.frombytes("L", (pix.width, pix.height), pix.samples)
         yield f"{path}[page {i}]", im
+
+
+def _pdf_pages_pdfium(path):
+    """Return a page generator, or None when pypdfium2 is not installed."""
+    try:
+        import pypdfium2 as pdfium
+        import pypdfium2.raw as pdfium_raw
+    except ImportError:
+        return None
+    return _iter_pdfium(path, pdfium, pdfium_raw)
+
+
+def _iter_pdfium(path, pdfium, pdfium_raw):
+    try:
+        doc = pdfium.PdfDocument(path)
+    except Exception as e:                 # noqa: BLE001 - bad file / password
+        raise StripError(f"{path}: cannot open PDF ({e})") from None
+    for i in range(len(doc)):
+        page = doc[i]
+        im = None
+        try:
+            objs = list(page.get_objects())
+            imgs = [o for o in objs if o.type == pdfium_raw.FPDF_PAGEOBJ_IMAGE]
+            if len(imgs) == 1:             # one full-page scan: use the embedded image untouched
+                try:
+                    im = imgs[0].get_bitmap(render=False).to_pil()
+                    im.load()
+                except Exception:          # noqa: BLE001 - fall back to rendering
+                    im = None
+            if im is None:
+                im = page.render(scale=PDF_RENDER_DPI / 72.0, grayscale=True).to_pil()
+        finally:
+            page.close()
+        yield f"{path}[page {i + 1}]", im
+
+
+def _pdf_pages_pypdf(path):
+    """Return a page generator, or None when pypdf is not installed."""
+    try:
+        import pypdf
+    except ImportError:
+        return None
+    return _iter_pypdf(path, pypdf)
+
+
+def _iter_pypdf(path, pypdf):
+    try:
+        reader = pypdf.PdfReader(path)
+        if reader.is_encrypted and not reader.decrypt(""):
+            raise StripError(f"{path}: the PDF is password protected")
+        n = len(reader.pages)
+    except StripError:
+        raise
+    except Exception as e:                 # noqa: BLE001
+        raise StripError(f"{path}: cannot open PDF ({e})") from None
+    for i in range(n):
+        try:
+            images = list(reader.pages[i].images)
+        except Exception as e:             # noqa: BLE001
+            raise StripError(f"{path}[page {i + 1}]: cannot extract the scan ({e})") from None
+        if not images:                      # blank / text-only page: nothing to read, go on
+            continue
+        for k, img in enumerate(images, 1):
+            im = img.image
+            im.load()
+            yield (f"{path}[page {i + 1}]" if len(images) == 1 else f"{path}[page {i + 1}, image {k}]"), im
+
+
+def load_images(path):
+    """Yield (label, PIL image) for an image file or for every page of a (multi-page) PDF.
+    PDF backends, first one installed wins: PyMuPDF, pypdfium2 (pip install pypdfium2), pypdf
+    (embedded scans only; pages without a scanned image are skipped). A page that is one scanned image is taken at its native resolution,
+    any other page is rendered at PDF_RENDER_DPI."""
+    if not path.lower().endswith(".pdf"):
+        with Image.open(path) as im:
+            im.load()
+            yield path, im.copy()
+        return
+    for backend in (_pdf_pages_pymupdf, _pdf_pages_pdfium, _pdf_pages_pypdf):
+        gen = backend(path)
+        if gen is not None:
+            yield from gen
+            return
+    raise StripError("reading PDFs needs a PDF library: pip install pypdfium2   "
+                     "(or pymupdf); or export the pages as PNG/TIFF")
 
 
 def decode_paths(paths):
@@ -1218,11 +1382,23 @@ def decode_paths(paths):
 
 
 def _safe_name(name, outdir):
-    base = "".join(c if c.isalnum() or c in "._-" else "_" for c in os.path.basename(name.replace("\\", "/"))) or "file"
-    path, i = os.path.join(outdir, base), 1
+    """Output path for a stored file name. Sub-directories in the name ('dir/sub/file') are
+    recreated under outdir; every component is sanitised, '.'/'..'/empty parts are dropped so a
+    strip can never write outside outdir, and an existing file is never overwritten."""
+    parts = []
+    for comp in name.replace("\\", "/").split("/"):
+        comp = "".join(c if c.isalnum() or c in "._-" else "_" for c in comp).strip(".")
+        if comp:
+            parts.append(comp)
+    if not parts:
+        parts = ["file"]
+    folder = os.path.join(outdir, *parts[:-1])
+    os.makedirs(folder, exist_ok=True)
+    base = parts[-1]
+    path, i = os.path.join(folder, base), 1
     stem, ext = os.path.splitext(base)
     while os.path.exists(path):          # never overwrite
-        path = os.path.join(outdir, f"{stem}_{i}{ext}")
+        path = os.path.join(folder, f"{stem}_{i}{ext}")
         i += 1
     return path
 
@@ -1687,6 +1863,57 @@ def run_interop(out=print):
 # --------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------
+def _ascii_name(name):
+    """Printable-ASCII version of a stored name (strip format limitation); '/' is kept."""
+    import unicodedata
+    out = []
+    for c in name:
+        if c.isascii() and ord(c) >= 32:
+            out.append(c)
+            continue
+        base = unicodedata.normalize("NFKD", c).encode("ascii", "ignore").decode("ascii")
+        out.append(base if base else "_")
+    return "".join(out)
+
+
+def collect_inputs(paths):
+    """Expand files and directories into [(disk_path, stored_name)].
+    A directory is walked recursively (sorted, symlinked dirs are not followed); stored names
+    are '<dir name>/<relative path>' with '/' separators, so decoding rebuilds the tree."""
+    items, seen = [], set()
+    for p in paths:
+        p = p.strip('"\'')
+        if os.path.isdir(p):
+            top = os.path.abspath(p)
+            root = os.path.basename(top.rstrip("/\\")) or "root"
+            n0 = len(items)
+            for cur, dirs, names in os.walk(top):
+                dirs.sort()
+                for n in sorted(names):
+                    full = os.path.join(cur, n)
+                    if not os.path.isfile(full):
+                        continue
+                    rel = os.path.relpath(full, top).replace(os.sep, "/")
+                    items.append((full, f"{root}/{rel}"))
+            if len(items) == n0:
+                print(f"warning: directory {p!r} contains no files")
+        elif os.path.isfile(p):
+            items.append((p, os.path.basename(p)))
+        else:
+            raise StripError(f"no such file or directory: {p!r}")
+    out = []
+    for full, name in items:
+        key = os.path.abspath(full)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((full, name))
+    if len(out) > 255:
+        raise StripError(f"{len(out)} files found, a strip set holds at most 255 - "
+                         "pack the directory into one .zip and encode that instead")
+    return out
+
+
 def _cmd_encode(a):
     import hashlib
     import base64
@@ -1696,13 +1923,18 @@ def _cmd_encode(a):
     want_pdf = a.format in ("pdf", "both")
     page = a.page or ("A4" if want_pdf else None)
     files = []
-    for p in a.files:
+    for p, name in collect_inputs(a.files):
         with open(p, "rb") as fh:
             data = fh.read()
         if a.text:
             data = to_text(data)
-        files.append(File(os.path.basename(p).upper()[:60] if a.upper else os.path.basename(p), data,
-                          execute=a.exec))
+        if a.upper:
+            name = name.upper()
+        ascii_name = _ascii_name(name)
+        if ascii_name != name:
+            print(f"note: file name {name!r} stored as {ascii_name!r} (strips hold printable ASCII only)")
+        files.append(File(ascii_name, data, execute=a.exec))
+    print(f"{len(files)} file(s), {sum(len(f.data) for f in files)} bytes to encode")
     strip_id = a.id or base64.b32encode(hashlib.sha1(
         b"".join(f.name.encode() + f.data for f in files)).digest())[:6].decode()
     max_len = a.max_length
@@ -1793,7 +2025,8 @@ def build_parser():
     ap = argparse.ArgumentParser(description=f"Cauzin Softstrip tool v{__version__}")
     sp = ap.add_subparsers(dest="cmd")
     e = sp.add_parser("encode", help="files -> strip image(s)")
-    e.add_argument("files", nargs="+")
+    e.add_argument("files", nargs="+", metavar="PATH",
+                   help="files and/or directories (directories are encoded recursively)")
     e.add_argument("-o", "--output", default="softstrip")
     e.add_argument("--nibbles", type=int, default=10, help="nibbles per row, 4..12 (default 10)")
     e.add_argument("--dpi", type=int, default=600)
@@ -1865,8 +2098,13 @@ def interactive():
         choice = input("choose: encode/decode/verify/stress/exit >>> ").strip().lower()
         try:
             if choice == "encode":
-                p = _split_paths(input("input file(s) (paths with spaces are OK) >>> "))
-                _cmd_encode(build_parser().parse_args(["encode", *p, "-o", "softstrip", "--verify"]))
+                p = _split_paths(input("input file(s) and/or directories (paths with spaces are OK) >>> "))
+                fmt = input("output format png/pdf/both [png] >>> ").strip().lower() or "png"
+                if fmt not in ("png", "pdf", "both"):
+                    print("unknown format, using png")
+                    fmt = "png"
+                _cmd_encode(build_parser().parse_args(["encode", *p, "-o", "softstrip", "--verify",
+                                                       "--format", fmt]))
             elif choice == "decode":
                 p = _split_paths(input("scan image path(s) >>> "))
                 _cmd_decode(build_parser().parse_args(["decode", *p]))

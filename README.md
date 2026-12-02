@@ -49,3 +49,122 @@ as the original file.
 
 Mam nadzieję, że to tłumaczenie jest dla Ciebie pomocne! 
 
+---
+
+## Encoding files and directories into a printable PDF (v01.01.00.00)
+
+The tool turns files into Cauzin Softstrip strips (15.9 mm wide, long strips are split into several) and can lay
+them out on A4 pages in a ready-to-print PDF.
+
+### Quick start (interactive menu)
+
+1. Start the tool with `run.bat` (or `python cauzin_softstrip.py`).
+2. Choose `encode`.
+3. Enter what to encode: one or more files **and/or directories**, separated by spaces. Paths that contain spaces
+   work as typed (`Z:\My Documents\keys`), or put them in quotes.
+4. Choose the output format: `pdf`, `png` or `both` (default `png`).
+5. The tool checks every strip and writes `softstrip.pdf` (and/or `softstrip.png`) into the current folder.
+6. **Print at 100% / "Actual size"** - never "Fit to page" or "Shrink to fit". Scaling changes the cell size
+   and can make the strips unreadable.
+
+### Command line
+
+```
+python cauzin_softstrip.py encode <files or directories...> -o <name> --format pdf
+```
+
+Examples:
+
+```
+# one file -> softstrip.pdf (A4)
+python cauzin_softstrip.py encode secret.zip --format pdf
+
+# a whole directory, recursively, to out.pdf
+python cauzin_softstrip.py encode "C:\my project" -o out --format pdf
+
+# mix files and directories, PDF + PNG pages, strips as long as the page allows, labelled "id n/total"
+python cauzin_softstrip.py encode notes.txt keys_dir -o out --format both --fill --labels
+
+# other paper sizes
+python cauzin_softstrip.py encode data.bin --format pdf --page Letter
+```
+
+Useful options:
+
+| Option | Meaning |
+| --- | --- |
+| `--format pdf\|png\|both` | `pdf` = ready-to-print PDF at true size, `png` = one image per strip (or per page with `--page`), `both` = PNG pages and PDF |
+| `--page A4` | Paper size: A3, A4, A5, B5, Letter, Legal or `WxH` in mm. PDF output uses A4 unless you set this |
+| `--fill` | Make strips as long as the page allows (fewer strips, fewer columns) |
+| `--labels` | Print `id n/total` above every strip, so the order is obvious after scanning |
+| `--margin`, `--gap` | Page margin and gap between strips in mm (keep the gap at 3 mm or more) |
+| `--text` | Convert to CRLF + `^Z` (Cauzin generic text) |
+| `--upper` | Store upper-case file names |
+| `--verify` | Structural check of every strip before writing (always on in the interactive menu) |
+| `-o NAME` | Output name without extension (default `softstrip`) |
+
+Strips longer than ~9 in (228.6 mm) do not fit the original hardware reader's window; software decoding from a
+scan is not affected.
+
+### Encoding a directory
+
+Give the path of a directory instead of (or next to) files and everything inside it is encoded, including all
+sub-directories:
+
+```
+python cauzin_softstrip.py encode "C:\my project" -o out --format pdf
+```
+
+* The folder structure is stored in the file names (`my project/src/main.py`), so decoding recreates the same
+  tree under the output folder (`decoded/my project/src/main.py`).
+* Names are stored as printable ASCII. Other characters are transliterated or replaced with `_`
+  (`zażółć.txt` becomes `zazo_c.txt`); the tool prints a note for every renamed file.
+* A single job holds at most **255 files**, and the file list must fit on the first strip. For larger trees
+  pack the directory into one `.zip` first and encode that file.
+* Empty directories are not stored, only files. Symbolic links to directories are not followed.
+* Data is not compressed. A directory of text or other compressible data becomes much shorter as a `.zip`; for
+  already-compressed data (zip, jpg, ...) it makes no difference. Zip with a password if the content is
+  sensitive: anyone who has the printed page can decode it.
+
+### Decoding
+
+1. Scan the printed strips (flatbed scanner, **300 dpi or better**; 600-1200 dpi for long strips). Lay the paper flat
+   and press it down: curled paper bends the strip, which the decoder can compensate for only up to a point.
+   Any orientation and any slight tilt is fine.
+2. Choose `decode` and enter the image path(s). All strips of one job must be given together (any order, any
+   number of files, one image may hold many strips).
+3. The files are written to `decoded/`, with their directory structure restored.
+
+```
+python cauzin_softstrip.py decode scan1.png scan2.png -d decoded
+```
+
+#### Decoding from PDF (also multi-page)
+
+Scans can be given as PDF files, with one strip or many per page and any number of pages:
+
+```
+python cauzin_softstrip.py decode scan.pdf -d decoded
+python cauzin_softstrip.py decode part1.pdf part2.pdf extra.png -d decoded
+```
+
+* Every page is read; strips from all pages and files are put together by their strip id, in any order. A
+  scanner's "multi-page PDF" output works as is, as does the PDF the tool itself writes with `--format pdf`.
+* A page that is one scanned image (what scanners produce) is read at the scan's **native resolution**, so
+  nothing is lost. Any other page (e.g. a PDF printed from a program) is rendered at 600 dpi
+  (`PDF_RENDER_DPI` at the top of `cauzin_softstrip.py`).
+* Blank pages are ignored. Password-protected PDFs are not supported.
+* PDF reading needs a PDF library: `pypdfium2` (installed by `setup.bat` / `pip install -r requirements.txt`).
+  `PyMuPDF` is used instead if you have it installed. With only `pypdf` available, scanned (image) pages
+  can be read but pages that need rendering cannot. Without any of them the tool tells you what to install; you can
+  also export the pages as PNG/TIFF.
+* Prefer scanning to PDF with lossless or high-quality compression. Heavy JPEG compression or a low scan
+  resolution (below 300 dpi) blurs the cells.
+
+### Troubleshooting
+
+* `strip #1 (with the directory) is missing` - one of the strips was not given, or not read. The first strip
+  carries the file list; every strip of the job is required.
+* `no strip decoded (...)` - rescan flatter, at a higher resolution, without a "scan enhancement" such as
+  sharpening or descreening, and make sure the page was printed at 100%.
+* Use `verify` on a scan to see whether a strip passes its checksum and parity checks.
