@@ -1037,6 +1037,49 @@ def _stage(e):
         2 if ("row clock" in m or "horizontal sync" in m or "nibble" in m) else 1
 
 
+def _unbow(g, blk=150, deg=6):
+    """Straighten a slow lateral bow of a long strip (scanner feed / paper curl) that a single
+    global tilt correction cannot remove. `g` is an upright strip (start bar on the left).
+    Returns the straightened float32 array, or None if the bar cannot be followed."""
+    import cv2
+    g = np.asarray(g, np.float32)
+    H, W = g.shape
+    if H < 4 * blk:
+        return None
+    ink = g < _otsu(g)
+    ys_, cx_ = [], []
+    for y0 in range(0, H - blk, blk // 2):
+        cp = ink[y0:y0 + blk, :max(8, int(W * 0.25))].mean(0)
+        idx = np.flatnonzero(cp > 0.8)
+        if idx.size == 0:
+            continue
+        run = [idx[0]]
+        for i in idx[1:]:
+            if i != run[-1] + 1:
+                break
+            run.append(i)
+        ys_.append(y0 + blk / 2.0)
+        cx_.append(float(np.mean(run)))
+    if len(ys_) < deg + 3:
+        return None
+    ys_, cx_ = np.array(ys_), np.array(cx_)
+    keep = np.ones(len(ys_), bool)
+    for _ in range(4):
+        p = np.polyfit(ys_[keep], cx_[keep], deg)
+        r = cx_ - np.polyval(p, ys_)
+        sd = max(1.0, 1.4826 * float(np.median(np.abs(r[keep]))))
+        keep = np.abs(r) < 3 * sd
+        if keep.sum() < deg + 3:
+            return None
+    yy = np.arange(H)
+    shift = np.polyval(p, yy) - np.polyval(p, H / 2.0)
+    if np.abs(shift).max() < 1.0:
+        return None
+    mapx = (np.arange(W)[None, :] + shift[:, None]).astype(np.float32)
+    mapy = np.repeat(yy[:, None], W, 1).astype(np.float32)
+    return cv2.remap(g, mapx, mapy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
 def _try_orientations(crop, order=(0, 180, 90, 270)):
     best = None
     for rot in order:
@@ -1047,6 +1090,12 @@ def _try_orientations(crop, order=(0, 180, 90, 270)):
             err = e
         except (IndexError, ValueError, FloatingPointError) as e:     # malformed geometry
             err = StripDecodeError(f"internal: {e}")
+        try:                                  # long strips: retry with the lateral bow removed
+            cu = _unbow(c)
+            if cu is not None:
+                return _decode_upright(np.ascontiguousarray(cu))
+        except (StripDecodeError, IndexError, ValueError, FloatingPointError, ImportError):
+            pass
         if best is None or _stage(err) > _stage(best):
             best = err
     raise best or StripDecodeError("no strip")
@@ -1779,19 +1828,50 @@ def build_parser():
     return ap
 
 
+def _split_paths(line):
+    """Split a typed list of paths; keeps paths that contain spaces ("quoted" or unquoted)."""
+    import shlex
+    line = line.strip()
+    if not line:
+        return []
+    if os.path.exists(line.strip('"\'')):
+        return [line.strip('"\'')]
+    try:
+        parts = shlex.split(line, posix=False)
+    except ValueError:
+        parts = line.split()
+    parts = [x.strip('"\'') for x in parts]
+    if all(os.path.exists(x) for x in parts):
+        return parts
+    # greedily glue neighbouring words back together until they form an existing file
+    out, i = [], 0
+    words = line.split()
+    while i < len(words):
+        for j in range(len(words), i, -1):
+            cand = " ".join(words[i:j]).strip('"\'')
+            if os.path.exists(cand):
+                out.append(cand)
+                i = j
+                break
+        else:
+            out.append(words[i].strip('"\''))
+            i += 1
+    return out
+
+
 def interactive():
     print(f"Custom Softstrip Tool - v{__version__}")
     while True:
         choice = input("choose: encode/decode/verify/stress/exit >>> ").strip().lower()
         try:
             if choice == "encode":
-                p = input("input file(s), space separated >>> ").split()
+                p = _split_paths(input("input file(s) (paths with spaces are OK) >>> "))
                 _cmd_encode(build_parser().parse_args(["encode", *p, "-o", "softstrip", "--verify"]))
             elif choice == "decode":
-                p = input("scan image path(s) >>> ").split()
+                p = _split_paths(input("scan image path(s) >>> "))
                 _cmd_decode(build_parser().parse_args(["decode", *p]))
             elif choice == "verify":
-                p = input("image path(s) >>> ").split()
+                p = _split_paths(input("image path(s) >>> "))
                 _cmd_verify(build_parser().parse_args(["verify", *p]))
             elif choice == "stress":
                 _cmd_stress(build_parser().parse_args(["stress", "--quick"]))
