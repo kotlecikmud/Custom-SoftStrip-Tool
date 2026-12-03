@@ -6,7 +6,7 @@ echo   Starting update process...
 echo ==============================
 
 REM Path to venv python
-set VENV_PYTHON=..\general_purpose_venv\Scripts\python.exe
+set VENV_PYTHON=venv\Scripts\python.exe
 
 REM Check if venv exists
 if not exist "%VENV_PYTHON%" (
