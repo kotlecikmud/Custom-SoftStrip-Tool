@@ -1,4 +1,7 @@
 Pillow
+pillow-heif
 opencv-python
 numpy
 pypdfium2
+PySide6
+cryptography

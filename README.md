@@ -1,5 +1,43 @@
 # Custom-SoftStrip-Tool
 
+## Desktop app (PySide6, v02.00.00.00)
+
+```
+pip install -r requirements.txt
+python main.py          # opens the graphical interface (or run.bat on Windows)
+```
+
+The window has four pages: **Encode** (drag & drop files/folders, PDF/PNG output, live preview of the printed
+pages, optional strip geometry), **Decode** (scans or PDFs -> original files, folder structure restored),
+**Verify** (does a scan decode?) and **Self-test** (generator validity, page layout and the distortion battery).
+Long jobs run in the background and can be cancelled. All command-line sub-commands below still work
+(`python main.py encode ...`, `decode`, `verify`, `stress`, `cli`).
+
+**Compression and encryption (optional).** On the Encode page choose *Deflate* (ZIP-like), *LZMA* (smallest) or
+*Best* (tries all, keeps the smallest) to need fewer strips, and/or tick *Encrypt with a password*
+(AES-256-GCM, key from scrypt; file names are hidden as well). The data is wrapped into one file `PACKAGE.SSZ`, so the
+strips stay ordinary Softstrips; the decoder detects the package from its header, unpacks it automatically and asks for
+the password when needed. There is no password recovery. Command line: `--compress none|deflate|lzma|auto`,
+`--ask-password` (or `--password`), and `decode ... --password`. Strips made without these options are unchanged and
+still readable by other Softstrip software.
+
+**Live strip view (Decode page).** While decoding, the *Strip view* tab shows every strip as it is read: a black box
+marks the bit being read, bits read correctly turn green (amber = needed a parity/checksum repair, red = still failing)
+and each finished section is outlined and named in the margin: `h-sync`, `v-sync`, `header`, `title` (strip id), `dir`,
+`folder`, `name`, `file`, `padding`. A file that continues on another strip is marked with an arrow. The speed is
+adjustable, the mini map on the left scrolls the strip, and the arrows browse the strips after decoding.
+
+**Progress map.** Decoding first counts the strips on every page (a quick segmentation pass, nothing is decoded), then the
+progress bar advances one step per strip (`Decoding strip 4 of 14 · page.pdf`) instead of one per file.
+
+**HEIC input.** iPhone/camera HEIC and HEIF images can be decoded and verified like any other scan (needs the
+`pillow-heif` package, included in `requirements.txt`). Photos work best when the paper is flat and square to the camera;
+a flatbed scan is still more reliable.
+
+Project layout: `softstrip/core.py` (engine, no UI), `softstrip/cli.py` (command line), `softstrip/gui/` (PySide6 UI).
+
+---
+
 The attached Python code performs the Softstrip encoder and decoder functions by using a header specifying the length of
 the data. It uses the Pillow (PIL) libraries for image handling, NumPy for numerical calculations, and Tkinter to create
 a simple graphical interface. This implementation is a proprietary solution intended for private use and combines
@@ -58,7 +96,7 @@ them out on A4 pages in a ready-to-print PDF.
 
 ### Quick start (interactive menu)
 
-1. Start the tool with `run.bat` (or `python cauzin_softstrip.py`).
+1. Start the tool with `run.bat` (or `python main.py`).
 2. Choose `encode`.
 3. Enter what to encode: one or more files **and/or directories**, separated by spaces. Paths that contain spaces
    work as typed (`Z:\My Documents\keys`), or put them in quotes.
@@ -70,23 +108,23 @@ them out on A4 pages in a ready-to-print PDF.
 ### Command line
 
 ```
-python cauzin_softstrip.py encode <files or directories...> -o <name> --format pdf
+python main.py encode <files or directories...> -o <name> --format pdf
 ```
 
 Examples:
 
 ```
 # one file -> softstrip.pdf (A4)
-python cauzin_softstrip.py encode secret.zip --format pdf
+python main.py encode secret.zip --format pdf
 
 # a whole directory, recursively, to out.pdf
-python cauzin_softstrip.py encode "C:\my project" -o out --format pdf
+python main.py encode "C:\my project" -o out --format pdf
 
 # mix files and directories, PDF + PNG pages, strips as long as the page allows, labelled "id n/total"
-python cauzin_softstrip.py encode notes.txt keys_dir -o out --format both --fill --labels
+python main.py encode notes.txt keys_dir -o out --format both --fill --labels
 
 # other paper sizes
-python cauzin_softstrip.py encode data.bin --format pdf --page Letter
+python main.py encode data.bin --format pdf --page Letter
 ```
 
 Useful options:
@@ -112,7 +150,7 @@ Give the path of a directory instead of (or next to) files and everything inside
 sub-directories:
 
 ```
-python cauzin_softstrip.py encode "C:\my project" -o out --format pdf
+python main.py encode "C:\my project" -o out --format pdf
 ```
 
 * The folder structure is stored in the file names (`my project/src/main.py`), so decoding recreates the same
@@ -136,7 +174,7 @@ python cauzin_softstrip.py encode "C:\my project" -o out --format pdf
 3. The files are written to `decoded/`, with their directory structure restored.
 
 ```
-python cauzin_softstrip.py decode scan1.png scan2.png -d decoded
+python main.py decode scan1.png scan2.png -d decoded
 ```
 
 #### Decoding from PDF (also multi-page)
@@ -144,15 +182,15 @@ python cauzin_softstrip.py decode scan1.png scan2.png -d decoded
 Scans can be given as PDF files, with one strip or many per page and any number of pages:
 
 ```
-python cauzin_softstrip.py decode scan.pdf -d decoded
-python cauzin_softstrip.py decode part1.pdf part2.pdf extra.png -d decoded
+python main.py decode scan.pdf -d decoded
+python main.py decode part1.pdf part2.pdf extra.png -d decoded
 ```
 
 * Every page is read; strips from all pages and files are put together by their strip id, in any order. A
   scanner's "multi-page PDF" output works as is, as does the PDF the tool itself writes with `--format pdf`.
 * A page that is one scanned image (what scanners produce) is read at the scan's **native resolution**, so
   nothing is lost. Any other page (e.g. a PDF printed from a program) is rendered at 600 dpi
-  (`PDF_RENDER_DPI` at the top of `cauzin_softstrip.py`).
+  (`PDF_RENDER_DPI` at the top of `main.py`).
 * Blank pages are ignored. Password-protected PDFs are not supported.
 * PDF reading needs a PDF library: `pypdfium2` (installed by `setup.bat` / `pip install -r requirements.txt`).
   `PyMuPDF` is used instead if you have it installed. With only `pypdf` available, scanned (image) pages
