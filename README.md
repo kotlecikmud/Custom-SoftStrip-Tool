@@ -157,8 +157,12 @@ python main.py encode "C:\my project" -o out --format pdf
   tree under the output folder (`decoded/my project/src/main.py`).
 * Names are stored as printable ASCII. Other characters are transliterated or replaced with `_`
   (`zażółć.txt` becomes `zazo_c.txt`); the tool prints a note for every renamed file.
-* A single job holds at most **255 files**, and the file list must fit on the first strip. For larger trees
-  pack the directory into one `.zip` first and encode that file.
+* A normal sequence holds at most **255 files and 127 strips**. If an uncompressed job exceeds either
+  generator limit, the encoder automatically creates independent sequences; oversized files are emitted as
+  `name.part001.ext`, `name.part002.ext`, etc. Decode all generated strips together. The recovered chunks
+  have to be concatenated in part-number order to reconstruct the original file. Automatic chunk splitting
+  currently requires compression and password encryption to be disabled. For large directory trees, a ZIP
+  archive is still the simplest way to preserve the complete directory as one file.
 * Empty directories are not stored, only files. Symbolic links to directories are not followed.
 * Data is not compressed. A directory of text or other compressible data becomes much shorter as a `.zip`; for
   already-compressed data (zip, jpg, ...) it makes no difference. Zip with a password if the content is

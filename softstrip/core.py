@@ -2569,9 +2569,6 @@ def collect_inputs(paths, log=None):
             continue
         seen.add(key)
         out.append((full, name))
-    if len(out) > 255:
-        raise StripError(f"{len(out)} files found, a strip set holds at most 255 - "
-                         "pack the directory into one .zip and encode that instead")
     return out
 
 
@@ -2706,7 +2703,67 @@ def run_encode(o: EncodeOptions, log=None, progress=None, cancelled=None) -> Enc
         log("warning: gaps under 3 mm make strips on a tilted scan hard to separate")
 
     stage("Building strips")
-    payloads = encode_files(files, lay, strip_id, max_len, o.os_type)
+    # Keep a normal job as one sequence whenever it fits. If the generator's
+    # 127-strip / 255-entry limits are exceeded, split the input into independent
+    # sequences. Each sequence carries one file chunk and therefore has its own
+    # directory/header and strip id; the decoder can process them in any order.
+    payload_groups = []
+    group_ids = []
+    split_required = len(files) > 255
+    if not split_required:
+        try:
+            payload_groups = [encode_files(files, lay, strip_id, max_len, o.os_type)]
+            group_ids = [strip_id]
+        except StripError as exc:
+            if "maximum is 127" not in str(exc) and "need 1..255 files" not in str(exc):
+                raise
+            split_required = True
+
+    if split_required and (used_method != "none" or o.password):
+        raise StripError("automatic chunk splitting currently requires compression=none and no password; "
+                         "encode the original file without package compression/encryption")
+    if split_required:
+        capacity = min(lay.capacity(max_len), 65000)
+        room = capacity - HEADER_LEN
+        if room <= 8:
+            raise StripError("max strip length leaves no room for data")
+        payload_groups, group_ids = [], []
+        part_no = 0
+        for original in files:
+            # One-file directory entry size; reserve it on the first strip.
+            dir_size = len(_directory([File(original.name, b"", original.cauzin_type,
+                                             original.os_filetype, original.execute)], o.os_type))
+            first_room = room - dir_size
+            if first_room <= 0:
+                raise StripError(f"file name {original.name!r} does not fit in the first strip")
+            # Leave room for the ".partNNN" suffix added to split-file names.
+            max_chunk = first_room + 126 * room - 32
+            data = original.data
+            pieces = [data[i:i + max_chunk] for i in range(0, len(data), max_chunk)] or [b""]
+            for piece_index, piece in enumerate(pieces, 1):
+                part_no += 1
+                if len(pieces) > 1:
+                    stem, ext = os.path.splitext(original.name)
+                    stored_name = f"{stem}.part{piece_index:03d}{ext}"
+                else:
+                    stored_name = original.name
+                chunk_file = File(stored_name, piece, original.cauzin_type,
+                                  original.os_filetype, original.execute)
+                # Six-character deterministic IDs keep independently decoded
+                # chunks from being merged into one sequence.
+                gid = base64.b32encode(hashlib.sha1(
+                    f"{strip_id}:{part_no}:{stored_name}".encode("ascii", "replace")
+                ).digest())[:6].decode("ascii")
+                group = encode_files([chunk_file], lay, gid, max_len, o.os_type)
+                if len(group) > 127:
+                    raise StripError("internal chunk sizing error: generated more than 127 strips")
+                payload_groups.append(group)
+                group_ids.append(gid)
+        log(f"split into {len(payload_groups)} independent sequence(s), each at most 127 strips")
+    payloads = [payload for group in payload_groups for payload in group]
+    strip_labels = []
+    for gid, group in zip(group_ids, payload_groups):
+        strip_labels.extend([f"{gid} {i}/{len(group)}" for i in range(1, len(group) + 1)])
 
     if o.verify:
         stage("Verifying strips")
@@ -2716,7 +2773,7 @@ def run_encode(o: EncodeOptions, log=None, progress=None, cancelled=None) -> Enc
         log("verify: all strips pass the structural check")
 
     stage("Rendering strips")
-    labels = [f"{strip_id} {i}/{len(payloads)}" for i in range(1, len(payloads) + 1)] if o.labels else None
+    labels = strip_labels if o.labels else None
     outs, previews, n_pages = [], [], 0
     out_dir = os.path.dirname(os.path.abspath(o.output))
     os.makedirs(out_dir, exist_ok=True)
@@ -2750,7 +2807,8 @@ def run_encode(o: EncodeOptions, log=None, progress=None, cancelled=None) -> Enc
             outs.append(fn)
         previews = [make_preview(im_) for im_ in imgs[:24]]
     progress(total, total, "Done")
-    log(f"strip id {strip_id!r}: {len(payloads)} strip(s), {sum(len(p) for p in payloads)} bytes on strips, "
+    log(f"{len(group_ids)} sequence(s), {len(payloads)} strip(s) total, "
+        f"{sum(len(p) for p in payloads)} bytes on strips, "
         f"strip width {lay.width_mm:.1f} mm, bit {lay.cell_mm:.3f} x {lay.row_mm:.3f} mm")
     log("PRINT AT 100% / 'ACTUAL SIZE' (never 'fit to page'): " + ", ".join(outs))
     return EncodeResult(outs, strip_id, len(payloads), n_pages, n_files, n_bytes,
