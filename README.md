@@ -1,6 +1,6 @@
 # Custom-SoftStrip-Tool
 
-## Desktop app (PySide6, v02.00.00.00)
+## Desktop app (PySide6, v02.02.00.00)
 
 ```
 pip install -r requirements.txt
@@ -210,3 +210,37 @@ python main.py decode part1.pdf part2.pdf extra.png -d decoded
 * `no strip decoded (...)` - rescan flatter, at a higher resolution, without a "scan enhancement" such as
   sharpening or descreening, and make sure the page was printed at 100%.
 * Use `verify` on a scan to see whether a strip passes its checksum and parity checks.
+
+
+## Raw extraction on checksum failure
+
+The Decode page includes **Export raw bytes when checksum validation fails** (enabled by default).
+When image geometry and byte extraction succeed but the strip checksum does not, the decoder
+preserves the extracted stream without attempting checksum repair and writes files into
+`<output folder>/raw_dump/`:
+
+- `raw_NNN.bin`: exact extracted bytes
+- `raw_NNN.hex`: hexadecimal dump
+- `raw_NNN.txt`: printable-ASCII view (non-printable bytes shown as dots)
+- `raw_NNN_report.txt`: source, geometry, parity status, header and checksum diagnostics
+
+Raw dumps are forensic outputs, not validated Softstrip files. The normal decoder remains strict
+when the option is disabled. The parity reader continues its existing best-effort parity repair;
+the option does not invent or alter bits to make the final checksum pass.
+
+
+## Raw extraction on checksum failure (v02.02.00.00)
+
+The Decode page enables **Export raw bytes when checksum validation fails** by default. When strip geometry and data sampling succeed but the checksum does not, the decoder preserves the original sampled payload without checksum-guided substitution and writes `raw_dump/raw_NNN.bin`, `raw_NNN.hex`, and `raw_NNN_report.txt` beneath the selected output folder. The report records the source image, byte count, stored/calculated checksum, row/parity diagnostics, and decoder notes. This mode does not certify the bytes as valid; it is intended for forensic inspection of legacy or damaged strips. Existing parity-assisted recovery remains available; raw bytes are the decoder's original payload when checksum-guided repair cannot validate it.
+
+
+## Automatic legacy decoding (v02.02.00.00)
+
+Early-development strips can contain a structurally valid file directory even when their
+checksum byte does not match the current checksum implementation. Decoding now makes a
+conservative compatibility attempt automatically: it accepts a checksum-mismatched plain
+data strip only when the file directory parses, filenames are printable ASCII, and the sum
+of declared file lengths exactly consumes the remaining payload. Invalid or ambiguous
+structures are still rejected. The decode log and Verify page identify when this legacy
+fallback was used. This is structural compatibility, not proof that the historical checksum
+algorithm has been reproduced.

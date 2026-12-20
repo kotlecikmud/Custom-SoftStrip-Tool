@@ -8,7 +8,7 @@ from PySide6.QtCore import QSettings, QUrl, Qt, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
                                QLineEdit, QPlainTextEdit,
-                               QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget, QFrame, QScrollArea)
+                               QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget, QFrame, QScrollArea, QCheckBox)
 
 from ..core import (PasswordRequired, StripError, WrongPassword, decode_paths, unpack_sequences,
                     write_decoded)
@@ -120,6 +120,9 @@ class DecodePage(TaskPage):
         self.folder.setText(self.settings.value("decode/folder", os.path.join(default_folder(), "decoded"), type=str))
         out.add(field("Save recovered files to", self.folder,
                       "Directory structure is recreated. Existing files are never overwritten."))
+        self.raw_dump = QCheckBox("Export raw bytes when checksum validation fails")
+        self.raw_dump.setChecked(True)
+        out.add(self.raw_dump)
         right.addWidget(out)
 
         enc = Card("Encryption")
@@ -211,8 +214,9 @@ class DecodePage(TaskPage):
         pw = self.password.text()
 
         def job(w):
+            raw_dir = os.path.join(outdir, "raw_dump") if self.raw_dump.isChecked() else None
             seqs, msgs = decode_paths(paths, log=w.log.emit, progress=w.progress.emit, cancelled=w.is_stopped,
-                                      on_strip=w.strip.emit)
+                                      on_strip=w.strip.emit, raw_dump_dir=raw_dir, strict_parity=False)
             return DecodeOutcome([], msgs, seqs, outdir, pw)
 
         self.run_job(job)

@@ -146,6 +146,7 @@ class StripInfo:
     strip_type: int
     body: bytes
     raw: bytes = b""
+    legacy_checksum: bool = False
 
 
 def _directory(files, os_type):
@@ -184,19 +185,54 @@ def build_payloads(files, strip_id="STRIP", capacity=1024, os_type=0x00):
     return out
 
 
-def parse_payload(p: bytes) -> StripInfo:
+def _legacy_payload_structure_is_valid(tail: bytes) -> bool:
+    """Strict structural fallback for early Softstrip payloads with a different checksum.
+
+    A checksum mismatch alone is never enough: the ordinary file directory must parse,
+    every filename must be printable, and the declared file sizes must consume the
+    payload exactly. This is deliberately limited to plain (uncompressed) data strips.
+    """
+    if len(tail) < 10 or tail[7] != 0 or tail[6] & 0x7F == 0:
+        return False
+    body = tail[10:]
+    if tail[8] & 0x80:
+        if len(body) < 2:
+            return False
+        body = body[:-2]
+    try:
+        _os_type, entries, data_offset = _parse_entries(body)
+        if not entries or not 0 <= data_offset <= len(body):
+            return False
+        # _parse_entries decodes names as Latin-1; require conservative ASCII names
+        # and an exact match between directory lengths and remaining data bytes.
+        for f, size in entries:
+            if not f.name or not f.name.isascii() or any(ord(ch) < 32 for ch in f.name):
+                return False
+            if size < 0:
+                return False
+        return sum(size for _f, size in entries) == len(body) - data_offset
+    except (IndexError, ValueError, UnicodeError, StripError):
+        return False
+
+
+def parse_payload(p: bytes, allow_legacy: bool = True) -> StripInfo:
     if len(p) < HEADER_LEN or p[:3] != bytes(3):
         raise StripError("bad data sync")
     length = int.from_bytes(p[3:5], "little")
     tail = p[6:5 + length]
     if len(tail) != length - 1 or len(tail) < 10:
         raise StripError("strip truncated")
-    if checksum(tail) != p[5]:
-        raise StripError("checksum mismatch")
+    checksum_ok = checksum(tail) == p[5]
+    legacy_ok = False
+    if not checksum_ok:
+        legacy_ok = bool(allow_legacy and _legacy_payload_structure_is_valid(tail))
+        if not legacy_ok:
+            raise StripError("checksum mismatch")
     body = tail[10:]
     if tail[8] & 0x80:           # optional CRC flag (algorithm never published): drop 2 bytes
         body = body[:-2]
-    return StripInfo(tail[:6], tail[6] & 0x7F, bool(tail[6] & 0x80), tail[7], body)
+    return StripInfo(tail[:6], tail[6] & 0x7F, bool(tail[6] & 0x80), tail[7], body,
+                     legacy_checksum=legacy_ok)
 
 
 def assemble(infos):
@@ -1117,7 +1153,7 @@ def _make_trace(g, pad, n, nrows, k0, rowA, rowp, base_dx, topL, botL, topR, bot
                       state, hs, payload, (nrows - k0) * 4 * n)
 
 
-def _decode_upright(gray, refine=True, extra_rows=0, trace=False):
+def _decode_upright(gray, refine=True, extra_rows=0, trace=False, raw_on_checksum_error=False):
     """Decode one strip from an (almost) upright greyscale array. Raises StripDecodeError.
     trace=True attaches a StripTrace (what was read where) to the result for the live view."""
     g = np.asarray(gray, np.float32)
@@ -1205,7 +1241,7 @@ def _decode_upright(gray, refine=True, extra_rows=0, trace=False):
         slope = np.polyfit(yy[okm], A_raw[okm], 1)[0]
         phi = -math.degrees(math.atan(slope))
         if abs(phi) > 0.012:
-            return _decode_upright(_rotate(g, phi, wm), refine=False, extra_rows=extra_rows, trace=trace)
+            return _decode_upright(_rotate(g, phi, wm), refine=False, extra_rows=extra_rows, trace=trace, raw_on_checksum_error=raw_on_checksum_error)
 
     def Aat(y):
         return np.interp(y, yy, A)
@@ -1489,15 +1525,21 @@ def _decode_upright(gray, refine=True, extra_rows=0, trace=False):
     if len(stream) < 5 + length:
         short_rows = -(-(5 + length - len(stream)) // max(1, n // 2))
         if extra_rows == 0 and 1 <= short_rows <= 3 and length < 65000:
-            return _decode_upright(gray, refine=refine, extra_rows=short_rows, trace=trace)
+            return _decode_upright(gray, refine=refine, extra_rows=short_rows, trace=trace, raw_on_checksum_error=raw_on_checksum_error)
         raise StripDecodeError(f"strip truncated: needs {5 + length} bytes, read {len(stream)}")
     payload = stream[:5 + length]
     if checksum(payload[6:]) != payload[5]:
         alt = _checksum_repair(pre_q, pre_bits, pre_ok, n, k0, length)
         if alt is None:
-            raise StripDecodeError(f"checksum mismatch ({int((~ok).sum())} parity-failed rows)")
-        payload = alt
-        notes.append("checksum-guided repair")
+            # Raw mode deliberately preserves the first-pass bytes even when the
+            # historical checksum does not match. No guessed/corrected bytes are substituted.
+            if raw_on_checksum_error:
+                notes.append(f"RAW DUMP: checksum mismatch (stored={payload[5]:02X}, calculated={checksum(payload[6:]):02X}); original bytes preserved")
+            else:
+                raise StripDecodeError(f"checksum mismatch ({int((~ok).sum())} parity-failed rows)")
+        else:
+            payload = alt
+            notes.append("checksum-guided repair")
     tr = None
     if trace:
         state = np.zeros((nrows, J), np.uint8)
@@ -1609,12 +1651,12 @@ def _unbow(g, blk=150, deg=6):
     return cv2.remap(g, mapx, mapy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
 
-def _try_orientations(crop, order=(0, 180, 90, 270), trace=False):
+def _try_orientations(crop, order=(0, 180, 90, 270), trace=False, raw_on_checksum_error=False):
     best = None
     for rot in order:
         c = np.rot90(crop, rot // 90) if rot else crop
         try:
-            return _decode_upright(np.ascontiguousarray(c), trace=trace)
+            return _decode_upright(np.ascontiguousarray(c), trace=trace, raw_on_checksum_error=raw_on_checksum_error)
         except StripDecodeError as e:
             err = e
         except (IndexError, ValueError, FloatingPointError) as e:     # malformed geometry
@@ -1622,7 +1664,7 @@ def _try_orientations(crop, order=(0, 180, 90, 270), trace=False):
         try:                                  # long strips: retry with the lateral bow removed
             cu = _unbow(c)
             if cu is not None:
-                return _decode_upright(np.ascontiguousarray(cu), trace=trace)
+                return _decode_upright(np.ascontiguousarray(cu), trace=trace, raw_on_checksum_error=raw_on_checksum_error)
         except (StripDecodeError, IndexError, ValueError, FloatingPointError, ImportError):
             pass
         if best is None or _stage(err) > _stage(best):
@@ -1668,7 +1710,7 @@ def count_strips(img):
         return 1
 
 
-def decode_image(img, trace=False, step=None):
+def decode_image(img, trace=False, step=None, raw_on_checksum_error=False):
     """Decode every strip found in a PIL image: one strip, or a whole scanned page with many
     strips (any mix of columns / stacked strips; page or single strips may be rotated).
     trace=True: every StripRead carries a StripTrace for the live view.
@@ -1683,7 +1725,7 @@ def decode_image(img, trace=False, step=None):
             m = 6
             crop = gp[max(0, ys - m):ye + m, max(0, xs - m):xe + m].astype(np.float32)
             try:
-                reads.append(_try_orientations(crop, trace=trace))
+                reads.append(_try_orientations(crop, trace=trace, raw_on_checksum_error=raw_on_checksum_error))
             except StripDecodeError as e:
                 last_err = e
         if reads:
@@ -1692,7 +1734,7 @@ def decode_image(img, trace=False, step=None):
         if step is not None:
             step(0)
         try:
-            reads.append(_try_orientations(gr.astype(np.float32), trace=trace))
+            reads.append(_try_orientations(gr.astype(np.float32), trace=trace, raw_on_checksum_error=raw_on_checksum_error))
         except StripDecodeError as e:
             raise last_err or e
     return reads
@@ -1845,7 +1887,7 @@ def load_images(path):
                      "(or pymupdf); or export the pages as PNG/TIFF")
 
 
-def decode_paths(paths, log=None, progress=None, cancelled=None, on_strip=None):
+def decode_paths(paths, log=None, progress=None, cancelled=None, on_strip=None, raw_dump_dir=None, strict_parity=False):
     """Decode images / PDFs -> list of sequences, each (os_type, [File]); plus messages.
     Strips of one job may be spread over any number of pages and files, in any order.
 
@@ -1860,6 +1902,29 @@ def decode_paths(paths, log=None, progress=None, cancelled=None, on_strip=None):
                                 of strips that were read before strip 1)"""
     infos, msgs, found = [], [], 0
     jobs, traces = {}, []
+    raw_index = 0
+
+    def save_raw(label, read):
+        nonlocal raw_index
+        if not raw_dump_dir or not any(n.startswith("RAW DUMP:") for n in read.notes):
+            return
+        os.makedirs(raw_dump_dir, exist_ok=True)
+        raw_index += 1
+        stem = f"raw_{raw_index:03d}"
+        data = bytes(read.payload)
+        report = [
+            f"Source: {label}", f"Bytes: {len(data)}",
+            f"Nibbles: {read.nibbles}", f"Rows: {read.rows}",
+            f"Parity-failed rows: {read.bad_rows}",
+            f"Stored checksum: {data[5]:02X}" if len(data) > 5 else "Stored checksum: unavailable",
+            f"Calculated checksum: {checksum(data[6:]):02X}" if len(data) > 6 else "Calculated checksum: unavailable",
+            "Notes:", *[f"  {n}" for n in read.notes],
+            "", "HEX:", data.hex(" "),
+        ]
+        with open(os.path.join(raw_dump_dir, stem + ".bin"), "wb") as f: f.write(data)
+        with open(os.path.join(raw_dump_dir, stem + ".hex"), "w", encoding="ascii") as f: f.write(data.hex(" ") + "\n")
+        with open(os.path.join(raw_dump_dir, stem + "_report.txt"), "w", encoding="utf-8") as f: f.write("\n".join(report) + "\n")
+        say(f"{label}: raw bytes saved to {os.path.join(raw_dump_dir, stem + '.bin')} ({len(data)} bytes; checksum not validated)")
     log = log or _noop
     progress = progress or _noop
 
@@ -1902,7 +1967,7 @@ def decode_paths(paths, log=None, progress=None, cancelled=None, on_strip=None):
 
                 step(0)
                 try:
-                    reads = decode_image(im, trace=on_strip is not None, step=step)
+                    reads = decode_image(im, trace=on_strip is not None, step=step, raw_on_checksum_error=True)
                 except StripError as e:
                     say(f"{label}: no strip decoded ({e})")
                     base += expect
@@ -1912,8 +1977,9 @@ def decode_paths(paths, log=None, progress=None, cancelled=None, on_strip=None):
                     expect = len(reads)
                 base += expect
                 for r in reads:
+                    save_raw(label, r)
                     try:
-                        info = parse_payload(r.payload)
+                        info = parse_payload(r.payload, allow_legacy=True)
                     except StripError as e:
                         say(f"{label}: {e}")
                         continue
@@ -1928,7 +1994,8 @@ def decode_paths(paths, log=None, progress=None, cancelled=None, on_strip=None):
                     found += 1
                     say(f"{label}: strip id={info.strip_id.decode('latin-1').strip()!r} "
                         f"seq={info.seq}  {r.nibbles} nibbles, {r.rows} rows, "
-                        f"parity-repaired rows {r.bad_rows}")
+                        f"parity-repaired rows {r.bad_rows}" +
+                        (" · legacy checksum accepted after strict structure validation" if info.legacy_checksum else ""))
                 if len(reads) > 1:
                     say(f"{label}: {len(reads)} strips on this image")
         except (StripError, OSError) as e:
@@ -1976,9 +2043,13 @@ def verify_paths(paths, progress=None, cancelled=None):
             for label, im in load_images(p):
                 _check(cancelled)
                 try:
-                    reads = decode_image(im)
+                    reads = decode_image(im, raw_on_checksum_error=True)
+                    infos = [parse_payload(r.payload, allow_legacy=True) for r in reads]
+                    notes = [n for r in reads for n in r.notes]
+                    if any(info.legacy_checksum for info in infos):
+                        notes.append("legacy checksum accepted after strict structure validation")
                     rows.append(VerifyRow(label, True, len(reads), [r.bad_rows for r in reads],
-                                          "; ".join(n for r in reads for n in r.notes)))
+                                          "; ".join(notes)))
                 except StripError as e:
                     rows.append(VerifyRow(label, False, 0, [], str(e)))
         except (StripError, OSError) as e:
